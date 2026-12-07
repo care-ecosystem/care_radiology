@@ -1,37 +1,78 @@
 import logging
 from collections import defaultdict
 
-from django.db.models import OuterRef, Q, Subquery
+from django.db.models import Case, CharField, Exists, IntegerField, OuterRef, Q, Subquery, Value, When
+from django.db.models.functions import Cast
 
+from care.emr.models.charge_item import ChargeItem
 from care.emr.models.location import FacilityLocation
 from care.emr.models.service_request import ServiceRequest
+from care.emr.resources.charge_item.spec import ChargeItemResourceOptions, ChargeItemStatusOptions
 from care_radiology.api.specs.external import WorklistDeviceSpec, WorklistLocationSpec
 from care_radiology.constants import DICOM_CARE_TYPE
 from care_radiology.models.imaging_study import ImagingStudy
-from care_radiology.services.modality_service import active_available_devices, dicom_enabler_id
+from care_radiology.services.modality_service import active_available_devices
 from care_radiology.settings import plugin_settings as settings
 from care_radiology.utils.patient import get_patient_uhid
 
 logger = logging.getLogger(__name__)
 
+# The charge item statuses a service request's billing_status can take, least advanced first.
+BILLING_STATUSES = (
+    ChargeItemStatusOptions.billable.value,
+    ChargeItemStatusOptions.billed.value,
+    ChargeItemStatusOptions.paid.value,
+)
 
-def worklist_devices(facility, device_id=None):
+
+def worklist_devices(facility, enabler=None):
     """
-    The facility's active, available DICOM devices that are located in a room, by name. With `device_id`, only
-    those connected to that DICOM Enabler, or a 400 naming the `device_id` filter when it is not a DICOM Enabler
-    of the facility.
+    The facility's active, available DICOM devices that are located in a room, by name. With `enabler`, only
+    those connected to that DICOM Enabler.
     """
     devices = active_available_devices(facility).filter(care_type=DICOM_CARE_TYPE, current_location__isnull=False)
-    if device_id is not None:
-        enabler_id = dicom_enabler_id(facility, device_id, field="device_id")
-        devices = devices.filter(metadata__dicom_enabler=str(enabler_id))
+    if enabler is not None:
+        devices = devices.filter(metadata__dicom_enabler=str(enabler.external_id))
     return list(devices.order_by("registered_name", "id"))
 
 
-def get_service_requests(*, facility, location_ids=None, from_date=None, to_date=None):
+def service_request_charge_items(statuses):
+    """The charge items of `statuses` raised for the outer query's service request."""
+    return ChargeItem.objects.filter(
+        service_resource=ChargeItemResourceOptions.service_request.value,
+        service_resource_id=Cast(OuterRef("external_id"), CharField()),
+        status__in=statuses,
+    )
+
+
+def billing_status():
     """
-    The facility's active service requests of the radiology category. With `location_ids`, only those whose
-    activity definition lists one of them; none when it is empty.
+    The least advanced status in BILLING_STATUSES among the charge items raised for the service request, so a
+    single unpaid charge item keeps it from being paid. Charge items of any other status (not_billable, aborted,
+    entered_in_error) are left out, and a service request with none left is null.
+    """
+    rank = Case(
+        *(When(status=status, then=Value(i)) for i, status in enumerate(BILLING_STATUSES)),
+        output_field=IntegerField(),
+    )
+    return Subquery(
+        service_request_charge_items(BILLING_STATUSES).order_by(rank).values("status")[:1],
+        output_field=CharField(),
+    )
+
+
+def has_unpaid_charge_items():
+    """Whether the service request has a charge item still to pay, so its billing status is neither paid nor null."""
+    return Exists(
+        service_request_charge_items([ChargeItemStatusOptions.billable.value, ChargeItemStatusOptions.billed.value])
+    )
+
+
+def get_service_requests(*, facility, location_ids=None, from_date=None, to_date=None, only_paid=False):
+    """
+    The facility's active service requests of the radiology category, each with its `billing_status`. With
+    `location_ids`, only those whose activity definition lists one of them; none when it is empty. With
+    `only_paid`, only those whose billing status is paid, or null as they have nothing to pay.
     """
     filters = Q(
         facility=facility,
@@ -50,23 +91,27 @@ def get_service_requests(*, facility, location_ids=None, from_date=None, to_date
         filters &= Q(created_date__lte=to_date)
 
     logger.info(
-        "Service Request filters - location_ids=%s, from_date=%s, to_date=%s, facility=%s",
+        "Service Request filters - location_ids=%s, from_date=%s, to_date=%s, only_paid=%s, facility=%s",
         location_ids,
         from_date,
         to_date,
+        only_paid,
         facility.external_id,
     )
 
-    return (
+    service_requests = (
         ServiceRequest.objects.filter(filters)
         .select_related("patient", "facility", "activity_definition", "requester")
         .annotate(
             accession_number=Subquery(
                 ImagingStudy.objects.filter(service_request=OuterRef("pk")).values("accession_number")[:1]
-            )
+            ),
+            billing_status=billing_status(),
         )
-        .order_by("-created_date")
     )
+    if only_paid:
+        service_requests = service_requests.filter(~has_unpaid_charge_items())
+    return service_requests.order_by("-created_date")
 
 
 def worklist_entries(service_requests, devices, location_ids=None):
@@ -112,6 +157,8 @@ def worklist_entry(sr, locations=()):
             "id": sr.external_id,
             "name": ad.title if ad else None,
             "description": code.get("display"),
+            "status": sr.status,
+            "billing_status": sr.billing_status,
             "body_site": body_site.get("display"),
             "body_site_id": body_site.get("code"),
             "procedure_id": code.get("code"),

@@ -99,6 +99,7 @@ class DicomEnablerMetadataWriteSpec(BaseModel):
     store_scp: DicomEndpointSpec
     modality_scp: DicomEndpointSpec
     assignment_status: AssignmentStatus | None = None
+    fetch_paid_worklist: bool = False
 
 
 class DicomEnablerMetadataReadSpec(BaseModel):
@@ -106,6 +107,7 @@ class DicomEnablerMetadataReadSpec(BaseModel):
     store_scp: DicomEndpointSpec | None = None
     modality_scp: DicomEndpointSpec | None = None
     assignment_status: AssignmentStatus | None = None
+    fetch_paid_worklist: bool = False
     last_synced_at: datetime | None = None
 
 

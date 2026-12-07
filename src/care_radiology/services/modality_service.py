@@ -41,9 +41,9 @@ def active_available_devices(facility):
     )
 
 
-def dicom_enabler_id(facility, value, field):
+def dicom_enabler(facility, value, field):
     """
-    `value` as the external_id of an active, available DICOM Enabler of the facility, or a 400 naming the query
+    The active, available DICOM Enabler of the facility whose external_id is `value`, or a 400 naming the query
     parameter `field`.
     """
     try:
@@ -57,13 +57,13 @@ def dicom_enabler_id(facility, value, field):
         raise ValidationError({field: "No DICOM Enabler with this id in the facility."})
     if not is_active_available(enabler):
         raise ValidationError({field: "Device is not active and available."})
-    return enabler_id
+    return enabler
 
 
-def get_modalities(*, facility, care_type=None, assignment_status=None, dicom_enabler=None, device_name=None):
+def get_modalities(*, facility, care_type=None, assignment_status=None, enabler_id=None, device_name=None):
     """
     The facility's active, available DICOM Enablers and DICOM devices, narrowed by the filters given.
-    `dicom_enabler` gives only the DICOM devices connected to that DICOM Enabler, not the enabler itself.
+    `enabler_id` gives only the DICOM devices connected to that DICOM Enabler, not the enabler itself.
     `device_name` matches any part of the device name, ignoring case.
     """
     filters = Q(care_type__in=[DICOM_ENABLER_CARE_TYPE, DICOM_CARE_TYPE])
@@ -83,9 +83,9 @@ def get_modalities(*, facility, care_type=None, assignment_status=None, dicom_en
             metadata__has_key="assignment_status"
         )
 
-    if dicom_enabler is not None:
-        enabler_id = dicom_enabler_id(facility, dicom_enabler, field="device_id")
-        filters &= Q(care_type=DICOM_CARE_TYPE, metadata__dicom_enabler=str(enabler_id))
+    if enabler_id is not None:
+        enabler = dicom_enabler(facility, enabler_id, field="device_id")
+        filters &= Q(care_type=DICOM_CARE_TYPE, metadata__dicom_enabler=str(enabler.external_id))
 
     return (
         active_available_devices(facility)

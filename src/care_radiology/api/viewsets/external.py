@@ -23,6 +23,7 @@ from care_radiology.services.dicom_service import (
     read_file_accession_number,
 )
 from care_radiology.services.modality_service import (
+    dicom_enabler,
     get_modalities,
     get_modality,
     modality_detail,
@@ -56,13 +57,15 @@ class FacilityExternalViewSet(DicomUploadMixin, ViewSet):
         self.authorize_read_worklist(facility)
         query = DicomWorklistQuerySpec(**request.query_params.dict())
 
-        devices = worklist_devices(facility, query.device_id)
-        location_ids = {device.current_location_id for device in devices} if query.device_id is not None else None
+        enabler = dicom_enabler(facility, query.device_id, field="device_id") if query.device_id is not None else None
+        devices = worklist_devices(facility, enabler)
+        location_ids = {device.current_location_id for device in devices} if enabler is not None else None
         service_requests = get_service_requests(
             location_ids=location_ids,
             from_date=query.created_date_after,
             to_date=query.created_date_before,
             facility=facility,
+            only_paid=bool(enabler and enabler.metadata.get("fetch_paid_worklist")),
         )
         paginator = CareLimitOffsetPagination()
         page = paginator.paginate_queryset(service_requests, request, view=self)
@@ -85,7 +88,7 @@ class FacilityExternalViewSet(DicomUploadMixin, ViewSet):
             facility=facility,
             care_type=query.care_type,
             assignment_status=query.assignment_status,
-            dicom_enabler=query.device_id,
+            enabler_id=query.device_id,
             device_name=query.device_name,
         )
         devices = AuthorizationController.call("get_accessible_radiology_devices", devices, request.user, facility)
