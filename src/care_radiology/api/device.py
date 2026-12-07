@@ -84,6 +84,8 @@ class ModalityDevice(DeviceTypeBase):
 class ModalityEnablerDevice(DeviceTypeBase):
     def _write_metadata(self, request_data, obj, is_create):
         validated_data = DicomEnablerMetadataWriteSpec(**request_data)
+        if validated_data.fetch_paid_worklist is None:
+            validated_data.fetch_paid_worklist = not is_create and bool(obj.metadata.get("fetch_paid_worklist"))
         return write_metadata(obj, validated_data, is_create)
 
     def handle_create(self, request_data, obj):
