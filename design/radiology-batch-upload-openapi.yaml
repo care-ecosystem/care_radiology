@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Radiology Plugin API - Batch DICOM Upload
   description: |
-    **Proposed, not implemented yet** (care_radiology issue #288). The current API is described
+    The current API is described
     in `radiology-updated-openapi.yaml`.
 
     - **Validate**: the browser checks the selected studies before sending any file. Advisory
@@ -46,7 +46,9 @@ paths:
         - Duplicates are checked only when `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` is on.
 
         The client uploads every study that is not in `errors`, without the files in `duplicates`.
-        Both empty means everything can be uploaded. An invalid study does not fail the request.
+        `valid` is true when no study has an error; duplicates do not make it false. An invalid
+        study does not fail the request, but the whole request fails with `502` when the PACS is
+        unavailable.
 
         Requires `can_write_radiology_data` on the service request's facility, or on the
         encounter's facility when no service request is given.
@@ -65,11 +67,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/ImagingStudyValidateResponse'
               example:
+                valid: false
                 errors:
                   - study_uid: "1.2.840.10008.5.1.4.1.1.2.5678"
                     type: accession_number_mismatch
                     msg: "Accession number does not match the service request"
-                    retryable: false
                 duplicates: ["1.2.840.10008.5.1.4.1.1.2.1234.1.1"]
         '400':
           description: |
@@ -91,6 +93,16 @@ paths:
           $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '502':
+          description: The PACS could not be asked for duplicates, so nothing was validated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                errors:
+                  - type: "pacs_unavailable"
+                    msg: "Could not reach the PACS, try again later"
 
   /api/care_radiology/patient/{patient_id}/imaging_study/upload/:
     parameters:
@@ -280,7 +292,6 @@ components:
         - study_uid
         - type
         - msg
-        - retryable
       properties:
         study_uid:
           $ref: '#/components/schemas/DicomUID'
@@ -289,19 +300,19 @@ components:
           enum:
             - accession_number_mismatch
             - study_link_conflict
-            - pacs_unavailable
         msg:
           type: string
-        retryable:
-          type: boolean
-          description: True only for `pacs_unavailable`
 
     ImagingStudyValidateResponse:
       type: object
       required:
+        - valid
         - errors
         - duplicates
       properties:
+        valid:
+          type: boolean
+          description: True when `errors` is empty, so every study can be uploaded
         errors:
           type: array
           description: The studies that cannot be uploaded, one entry each; empty when all can
