@@ -1,0 +1,577 @@
+openapi: 3.0.3
+info:
+  title: Radiology Plugin API - Batch DICOM Upload
+  description: |
+    **Proposed, not implemented yet** (care_radiology issue #288). The current API is described
+    in `radiology-updated-openapi.yaml`.
+
+    - **Validate**: the browser checks the selected studies before sending any file. Advisory
+      only: nothing is saved, and the upload checks everything again from the files.
+    - **Upload**: sends several files of one study in one request, with a result for each file.
+      The DICOM Enabler skips validate and calls its own upload directly.
+
+    No model or migration is needed: the upload uses the existing `ImagingStudy` and `DicomStudy`.
+
+    **Old clients:** a request with a single `file` instead of `files` keeps its current behaviour
+    and response, on both upload endpoints.
+  version: 1.0.0-draft
+
+servers:
+  - url: https://care.ohc.network/
+    description: Dev server
+
+tags:
+  - name: Imaging Study
+    description: Validate and upload DICOM files from the browser
+  - name: External APIs
+    description: Upload DICOM files from the DICOM Enabler, with a service account token
+
+security:
+  - BearerAuth: []
+
+paths:
+  /api/care_radiology/patient/{patient_id}/imaging_study/validate/:
+    parameters:
+      - $ref: '#/components/parameters/PatientId'
+    post:
+      tags:
+        - Imaging Study
+      summary: Validate studies before uploading them
+      description: |
+        Checks each study's accession number, its links to other imaging studies, and which of its
+        files are already in the PACS. Nothing is saved, and no imaging study is created.
+
+        - The accession number is checked only when `service_request_id` is given and
+          `CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER` is on.
+        - Duplicates are checked only when `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` is on.
+
+        An invalid study does not fail the request: its reason is in its own `error`.
+
+        Requires `can_write_radiology_data` on the service request's facility, or on the
+        encounter's facility when no service request is given.
+      operationId: imagingStudyValidate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImagingStudyValidateRequest'
+      responses:
+        '200':
+          description: One result per study, in the order of the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImagingStudyValidateResponse'
+              example:
+                studies:
+                  - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                    valid: true
+                    duplicates: ["1.2.840.10008.5.1.4.1.1.2.1234.1.1"]
+                    error: null
+                  - study_uid: "1.2.840.10008.5.1.4.1.1.2.5678"
+                    valid: false
+                    duplicates: []
+                    error:
+                      type: accession_number_mismatch
+                      msg: "Accession number does not match the service request"
+                      retryable: false
+        '400':
+          description: |
+            Invalid body, a limit is exceeded, the service request is not of the encounter, or the
+            imaging study is cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                errors:
+                  - type: "imaging_study_cancelled"
+                    msg: "The service request's imaging study is cancelled"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/care_radiology/patient/{patient_id}/imaging_study/upload/:
+    parameters:
+      - $ref: '#/components/parameters/PatientId'
+    post:
+      tags:
+        - Imaging Study
+      summary: Upload a batch of DICOM files of one study
+      description: |
+        Stores the files in the PACS with one STOW-RS request and links the study to the service
+        request's imaging study, or without `service_request_id` to the encounter's imaging study
+        that has none, created on first use.
+
+        A file that fails its checks does not fail the batch: the remaining files are still stored.
+
+        - Each file's accession number is checked only when `service_request_id` is given and
+          `CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER` is on.
+        - Duplicates already in the PACS, and files another request is uploading, are rejected only
+          when `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` is on.
+
+        Requires `can_write_radiology_data` on the service request's facility, or on the
+        encounter's facility when no service request is given.
+      operationId: dicomBatchUpload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ImagingStudyUploadRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/UploadResults'
+        '400':
+          description: |
+            The whole batch is rejected and nothing is stored: invalid body, a limit is exceeded,
+            the service request is not of the encounter, the imaging study is cancelled, or the
+            study is already linked elsewhere.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                errors:
+                  - type: "study_link_conflict"
+                    msg: "Study is already linked to another patient"
+                    study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/care_radiology/facility/{facility_id}/external/imaging_study/upload/:
+    parameters:
+      - $ref: '#/components/parameters/FacilityId'
+    post:
+      tags:
+        - External APIs
+      summary: Upload a batch of DICOM files of one study (DICOM Enabler)
+      description: |
+        Same as the browser upload, except that the imaging study is found in the facility by
+        `accession_number`, and each file's accession number is always checked against it,
+        whatever `CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER` is.
+
+        Requires `can_write_upload_dicom_study` on the facility.
+      operationId: dicomBatchUploadExternal
+      security:
+        - ServiceAccountToken: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ExternalImagingStudyUploadRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/UploadResults'
+        '400':
+          description: |
+            The whole batch is rejected and nothing is stored: invalid body, a limit is exceeded,
+            no non-cancelled imaging study in the facility has the accession number, or the study
+            is already linked elsewhere.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                errors:
+                  - type: "accession_number_unmatched"
+                    msg: "No imaging study in the facility has the accession number"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Standard CARE JWT token
+    ServiceAccountToken:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: "Service account token, sent as `Authorization: Token <key>`"
+
+  parameters:
+    PatientId:
+      name: patient_id
+      in: path
+      required: true
+      description: Patient external_id (UUID)
+      schema:
+        type: string
+        format: uuid
+    FacilityId:
+      name: facility_id
+      in: path
+      required: true
+      description: Facility external_id (UUID)
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    DicomUID:
+      type: string
+      pattern: '^[0-9.]+$'
+      maxLength: 64
+      example: "1.2.840.10008.5.1.4.1.1.2.1234"
+
+    # ===================== Validate =====================
+    StudyValidate:
+      type: object
+      required:
+        - study_uid
+        - sop_instance_uids
+      properties:
+        study_uid:
+          $ref: '#/components/schemas/DicomUID'
+        accession_number:
+          type: string
+          nullable: true
+          description: As read from the files; null when they have none
+        sop_instance_uids:
+          type: array
+          minItems: 1
+          description: At most 20,000 across all studies of the request
+          items:
+            $ref: '#/components/schemas/DicomUID'
+
+    ImagingStudyValidateRequest:
+      type: object
+      required:
+        - encounter_id
+        - studies
+      properties:
+        encounter_id:
+          type: string
+          format: uuid
+          description: Encounter external_id. Must belong to the patient.
+        service_request_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: ServiceRequest external_id. Must belong to the patient and to the encounter.
+        studies:
+          type: array
+          minItems: 1
+          maxItems: 50
+          description: Each `study_uid` must appear only once
+          items:
+            $ref: '#/components/schemas/StudyValidate'
+
+    StudyValidateResult:
+      type: object
+      required:
+        - study_uid
+        - valid
+        - duplicates
+        - error
+      properties:
+        study_uid:
+          $ref: '#/components/schemas/DicomUID'
+        valid:
+          type: boolean
+        duplicates:
+          type: array
+          description: SOP Instance UIDs already in the PACS, which the client can skip
+          items:
+            $ref: '#/components/schemas/DicomUID'
+        error:
+          type: object
+          nullable: true
+          description: Null when `valid` is true
+          required:
+            - type
+            - msg
+            - retryable
+          properties:
+            type:
+              type: string
+              enum:
+                - accession_number_mismatch
+                - study_link_conflict
+                - pacs_unavailable
+            msg:
+              type: string
+            retryable:
+              type: boolean
+              description: True only for `pacs_unavailable`
+
+    ImagingStudyValidateResponse:
+      type: object
+      required:
+        - studies
+      properties:
+        studies:
+          type: array
+          items:
+            $ref: '#/components/schemas/StudyValidateResult'
+
+    # ===================== Upload =====================
+    UploadFiles:
+      type: array
+      minItems: 1
+      maxItems: 20
+      description: |
+        DICOM files of the study. A batch of several files is at most 50 MB in total as sent; a
+        larger file is sent alone in its own batch, limited only by the server's request size.
+        Each may be gzipped, which is detected from its content; the PACS always receives it
+        unzipped. The files of a batch may unzip to at most 2 GB in total; a file that goes over
+        it is rejected with `file_too_large`, and the other files are still processed. Filenames are
+        not checked, so a file does not need a `.dcm` or `.dicom` extension.
+      items:
+        type: string
+        format: binary
+
+    ImagingStudyUploadRequest:
+      type: object
+      required:
+        - encounter_id
+        - study_uid
+        - files
+      properties:
+        encounter_id:
+          type: string
+          format: uuid
+          description: Encounter external_id. Must belong to the patient.
+        service_request_id:
+          type: string
+          format: uuid
+          description: Optional ServiceRequest external_id. Must belong to the patient and to the encounter.
+        study_uid:
+          $ref: '#/components/schemas/DicomUID'
+        files:
+          $ref: '#/components/schemas/UploadFiles'
+
+    ExternalImagingStudyUploadRequest:
+      type: object
+      required:
+        - accession_number
+        - study_uid
+        - files
+      properties:
+        accession_number:
+          type: string
+          minLength: 1
+          maxLength: 100
+        study_uid:
+          $ref: '#/components/schemas/DicomUID'
+        files:
+          $ref: '#/components/schemas/UploadFiles'
+
+    FileUploadError:
+      type: object
+      nullable: true
+      description: Null when `status` is `stored`
+      required:
+        - type
+        - msg
+        - retryable
+        - uploaded
+      properties:
+        type:
+          type: string
+          description: |
+            Not retryable:
+            - `file_unreadable`: not valid gzip or DICOM, or it has no Study or SOP Instance UID
+            - `file_too_large`: unzipping it takes the batch over 2 GB
+            - `study_uid_mismatch`: the file is of another study than `study_uid`
+            - `accession_number_mismatch`: the file's accession number is missing or does not match,
+              when it is checked
+            - `duplicate_in_request`: an earlier file of the batch has the same SOP Instance UID
+            - `duplicate`: already in the PACS
+            - `pacs_rejected`: the PACS refused the file
+            - `study_link_conflict`: stored, but the study was linked elsewhere meanwhile
+
+            Retryable:
+            - `upload_in_progress`: another request is uploading the file
+            - `cleanup_in_progress`: a failed upload of the file is still being removed from the PACS
+            - `cache_unavailable`: the file could not be claimed for the upload
+            - `pacs_unavailable`: the PACS could not be asked for duplicates
+            - `pacs_error`: the PACS failed, or gave no result for the file
+            - `pacs_timeout`: the PACS did not answer in time
+          enum:
+            - file_unreadable
+            - file_too_large
+            - study_uid_mismatch
+            - accession_number_mismatch
+            - duplicate_in_request
+            - duplicate
+            - pacs_rejected
+            - study_link_conflict
+            - upload_in_progress
+            - cleanup_in_progress
+            - cache_unavailable
+            - pacs_unavailable
+            - pacs_error
+            - pacs_timeout
+        msg:
+          type: string
+        retryable:
+          type: boolean
+          description: Whether sending the same file again can succeed
+        uploaded:
+          type: boolean
+          description: True only for `study_link_conflict`, whose file is in the PACS but not linked
+
+    FileUploadResult:
+      type: object
+      required:
+        - index
+        - sop_instance_uid
+        - status
+        - error
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: Position of the file in `files`
+        sop_instance_uid:
+          type: string
+          nullable: true
+          description: Null when it could not be read from the file
+        status:
+          type: string
+          enum: [stored, invalid]
+        error:
+          $ref: '#/components/schemas/FileUploadError'
+
+    ImagingStudyUploadResponse:
+      type: object
+      required:
+        - study_uid
+        - service_request_id
+        - results
+      properties:
+        study_uid:
+          $ref: '#/components/schemas/DicomUID'
+        service_request_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Null when the imaging study has no service request
+        results:
+          type: array
+          description: One result per file, in the order of `files`
+          items:
+            $ref: '#/components/schemas/FileUploadResult'
+
+    # ===================== Errors =====================
+    ErrorEnvelope:
+      type: object
+      required:
+        - errors
+      properties:
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            required:
+              - type
+              - msg
+            properties:
+              type:
+                type: string
+              msg:
+                description: A message, or messages keyed by field
+
+    Error:
+      type: object
+      properties:
+        detail:
+          type: string
+
+  responses:
+    UploadResults:
+      description: |
+        The batch was processed. Check each file's `status`: this is also the answer when some or
+        all of the files are invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ImagingStudyUploadResponse'
+          example:
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+            service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+            results:
+              - index: 0
+                sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                status: stored
+                error: null
+              - index: 1
+                sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.2"
+                status: invalid
+                error:
+                  type: duplicate
+                  msg: "File is already in the PACS"
+                  retryable: false
+                  uploaded: false
+              - index: 2
+                sop_instance_uid: null
+                status: invalid
+                error:
+                  type: file_unreadable
+                  msg: "Could not read the DICOM file"
+                  retryable: false
+                  uploaded: false
+
+    Unauthorized:
+      description: Missing or invalid authentication
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            detail: "Authentication credentials were not provided"
+
+    Forbidden:
+      description: Authenticated but not permitted
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            detail: "You do not have permission to write radiology data for this facility"
+
+    NotFound:
+      description: The facility, patient, encounter or service request does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            errors:
+              - type: "object_not_found"
+                msg: "No Encounter matches the given query."
+
+    InternalServerError:
+      description: Unexpected error. The same request can be sent again.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            errors:
+              - type: "dicom_upload_error"
+                msg: "Exception occurred"
