@@ -45,7 +45,8 @@ paths:
           `CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER` is on.
         - Duplicates are checked only when `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` is on.
 
-        An invalid study does not fail the request: its reason is in its own `error`.
+        The client uploads every study that is not in `errors`, without the files in `duplicates`.
+        Both empty means everything can be uploaded. An invalid study does not fail the request.
 
         Requires `can_write_radiology_data` on the service request's facility, or on the
         encounter's facility when no service request is given.
@@ -58,24 +59,18 @@ paths:
               $ref: '#/components/schemas/ImagingStudyValidateRequest'
       responses:
         '200':
-          description: One result per study, in the order of the request
+          description: The studies that cannot be uploaded and the files that can be skipped
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ImagingStudyValidateResponse'
               example:
-                studies:
-                  - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
-                    valid: true
-                    duplicates: ["1.2.840.10008.5.1.4.1.1.2.1234.1.1"]
-                    error: null
+                errors:
                   - study_uid: "1.2.840.10008.5.1.4.1.1.2.5678"
-                    valid: false
-                    duplicates: []
-                    error:
-                      type: accession_number_mismatch
-                      msg: "Accession number does not match the service request"
-                      retryable: false
+                    type: accession_number_mismatch
+                    msg: "Accession number does not match the service request"
+                    retryable: false
+                duplicates: ["1.2.840.10008.5.1.4.1.1.2.1234.1.1"]
         '400':
           description: |
             Invalid body, a limit is exceeded, the service request is not of the encounter, or the
@@ -279,53 +274,46 @@ components:
           items:
             $ref: '#/components/schemas/StudyValidate'
 
-    StudyValidateResult:
+    StudyValidateError:
       type: object
       required:
         - study_uid
-        - valid
-        - duplicates
-        - error
+        - type
+        - msg
+        - retryable
       properties:
         study_uid:
           $ref: '#/components/schemas/DicomUID'
-        valid:
+        type:
+          type: string
+          enum:
+            - accession_number_mismatch
+            - study_link_conflict
+            - pacs_unavailable
+        msg:
+          type: string
+        retryable:
           type: boolean
-        duplicates:
-          type: array
-          description: SOP Instance UIDs already in the PACS, which the client can skip
-          items:
-            $ref: '#/components/schemas/DicomUID'
-        error:
-          type: object
-          nullable: true
-          description: Null when `valid` is true
-          required:
-            - type
-            - msg
-            - retryable
-          properties:
-            type:
-              type: string
-              enum:
-                - accession_number_mismatch
-                - study_link_conflict
-                - pacs_unavailable
-            msg:
-              type: string
-            retryable:
-              type: boolean
-              description: True only for `pacs_unavailable`
+          description: True only for `pacs_unavailable`
 
     ImagingStudyValidateResponse:
       type: object
       required:
-        - studies
+        - errors
+        - duplicates
       properties:
-        studies:
+        errors:
           type: array
+          description: The studies that cannot be uploaded, one entry each; empty when all can
           items:
-            $ref: '#/components/schemas/StudyValidateResult'
+            $ref: '#/components/schemas/StudyValidateError'
+        duplicates:
+          type: array
+          description: |
+            SOP Instance UIDs already in the PACS, across all studies without an error. The client
+            skips these files.
+          items:
+            $ref: '#/components/schemas/DicomUID'
 
     # ===================== Upload =====================
     UploadFiles:
@@ -335,8 +323,9 @@ components:
       description: |
         DICOM files of the study. A batch of several files is at most 50 MB in total as sent; a
         larger file is sent alone in its own batch, limited only by the server's request size.
-        Each may be gzipped, which is detected from its content; the PACS always receives it
-        unzipped. The files of a batch may unzip to at most 2 GB in total; a file that goes over
+        Each may be gzipped: the browser does so when `REACT_RADIOLOGY_GZIP_UPLOADS` is on in the
+        frontend's env (off by default). CARE needs no setting, it detects gzip from the file's
+        content, and the PACS always receives the file unzipped. The files of a batch may unzip to at most 2 GB in total; a file that goes over
         it is rejected with `file_too_large`, and the other files are still processed. Filenames are
         not checked, so a file does not need a `.dcm` or `.dicom` extension.
       items:
