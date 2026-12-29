@@ -44,6 +44,8 @@ paths:
         - The accession number is checked only when `service_request_id` is given and
           `CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER` is on.
         - Duplicates are checked only when `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` is on.
+        - A study linked to another patient is always a `study_link_conflict`. One linked to another
+          service request or encounter is only while `CARE_RADIOLOGY_UNIQUE_STUDY_PER_SR` is on.
 
         The client uploads every study that is not in `errors`, without the files in `duplicates`.
         `valid` is true when no study has an error; duplicates do not make it false. An invalid
@@ -66,13 +68,83 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ImagingStudyValidateResponse'
-              example:
-                valid: false
-                errors:
-                  - study_uid: "1.2.840.10008.5.1.4.1.1.2.5678"
-                    type: accession_number_mismatch
-                    msg: "Accession number does not match the service request"
-                duplicates: ["1.2.840.10008.5.1.4.1.1.2.1234.1.1"]
+              examples:
+                all_new:
+                  summary: Nothing uploaded yet, upload every file
+                  value:
+                    valid: true
+                    errors: []
+                    duplicates: []
+                some_files_uploaded:
+                  summary: Some files are already in the PACS, upload the others
+                  value:
+                    valid: true
+                    errors: []
+                    duplicates:
+                      - "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                whole_study_uploaded:
+                  summary: Every file of the study is already in the PACS, nothing to upload
+                  value:
+                    valid: true
+                    errors: []
+                    duplicates:
+                      - "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                      - "1.2.840.10008.5.1.4.1.1.2.1234.1.2"
+                linked_to_another_service_request:
+                  summary: The study is already linked to another service request
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                        type: study_link_conflict
+                        msg: "Study is already linked to a different service request: 3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                    duplicates: []
+                linked_to_another_patient:
+                  summary: The study is already linked to another patient
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                        type: study_link_conflict
+                        msg: "Study is already linked to another patient"
+                    duplicates: []
+                linked_to_another_encounter:
+                  summary: The study is already linked to another encounter, without a service request
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                        type: study_link_conflict
+                        msg: "Study is already linked to a different encounter: 9b2d6c1e-4f0a-4c58-8a77-2f1e5d3b6a90"
+                    duplicates: []
+                linked_to_encounter_without_service_request:
+                  summary: The study is already linked to this encounter, without a service request
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                        type: study_link_conflict
+                        msg: "Study is already linked to this encounter without a service request"
+                    duplicates: []
+                accession_number_mismatch:
+                  summary: The accession number is not the service request's
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.5678"
+                        type: accession_number_mismatch
+                        msg: "Accession number does not match the service request"
+                    duplicates: []
+                mixed:
+                  summary: One study has an error, the other can be uploaded without its duplicate
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.5678"
+                        type: accession_number_mismatch
+                        msg: "Accession number does not match the service request"
+                    duplicates:
+                      - "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
         '400':
           description: |
             Invalid body, a limit is exceeded, the service request is not of the encounter, or the
@@ -81,10 +153,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-              example:
-                errors:
-                  - type: "imaging_study_cancelled"
-                    msg: "The service request's imaging study is cancelled"
+              examples:
+                missing_field:
+                  $ref: '#/components/examples/MissingField'
+                invalid_study_uid:
+                  $ref: '#/components/examples/InvalidStudyUid'
+                too_many_studies:
+                  $ref: '#/components/examples/TooManyStudies'
+                too_many_sop_instances:
+                  $ref: '#/components/examples/TooManySopInstances'
+                repeated_study:
+                  $ref: '#/components/examples/RepeatedStudy'
+                service_request_not_of_encounter:
+                  $ref: '#/components/examples/ServiceRequestNotOfEncounter'
+                imaging_study_cancelled:
+                  $ref: '#/components/examples/ImagingStudyCancelled'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -144,11 +227,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-              example:
-                errors:
-                  - type: "study_link_conflict"
-                    msg: "Study is already linked to another patient"
-                    study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+              examples:
+                missing_field:
+                  $ref: '#/components/examples/MissingField'
+                invalid_study_uid:
+                  $ref: '#/components/examples/InvalidStudyUid'
+                no_files:
+                  $ref: '#/components/examples/NoFiles'
+                too_many_files:
+                  $ref: '#/components/examples/TooManyFiles'
+                batch_too_large:
+                  $ref: '#/components/examples/BatchTooLarge'
+                service_request_not_of_encounter:
+                  $ref: '#/components/examples/ServiceRequestNotOfEncounter'
+                imaging_study_cancelled:
+                  $ref: '#/components/examples/ImagingStudyCancelled'
+                linked_to_another_patient:
+                  $ref: '#/components/examples/LinkedToAnotherPatient'
+                linked_to_another_service_request:
+                  $ref: '#/components/examples/LinkedToAnotherServiceRequest'
+                linked_to_another_encounter:
+                  $ref: '#/components/examples/LinkedToAnotherEncounter'
+                linked_to_encounter_without_service_request:
+                  $ref: '#/components/examples/LinkedToEncounterWithoutServiceRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -192,16 +293,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
-              example:
-                errors:
-                  - type: "accession_number_unmatched"
-                    msg: "No imaging study in the facility has the accession number"
+              examples:
+                missing_accession_number:
+                  $ref: '#/components/examples/MissingAccessionNumber'
+                invalid_study_uid:
+                  $ref: '#/components/examples/InvalidStudyUid'
+                no_files:
+                  $ref: '#/components/examples/NoFiles'
+                too_many_files:
+                  $ref: '#/components/examples/TooManyFiles'
+                batch_too_large:
+                  $ref: '#/components/examples/BatchTooLarge'
+                accession_number_unmatched:
+                  $ref: '#/components/examples/AccessionNumberUnmatched'
+                linked_to_another_patient:
+                  $ref: '#/components/examples/LinkedToAnotherPatient'
+                linked_to_another_service_request:
+                  $ref: '#/components/examples/LinkedToAnotherServiceRequest'
+                linked_to_another_encounter:
+                  $ref: '#/components/examples/LinkedToAnotherEncounter'
+                linked_to_encounter_without_service_request:
+                  $ref: '#/components/examples/LinkedToEncounterWithoutServiceRequest'
         '401':
-          $ref: '#/components/responses/Unauthorized'
+          $ref: '#/components/responses/ExternalUnauthorized'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          $ref: '#/components/responses/ExternalForbidden'
         '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/ExternalNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -502,6 +620,136 @@ components:
         detail:
           type: string
 
+  examples:
+    MissingField:
+      summary: A required field is missing
+      value:
+        errors:
+          - type: "missing"
+            loc: ["encounter_id"]
+            msg: "Field required"
+    InvalidStudyUid:
+      summary: Not a valid DICOM UID
+      value:
+        errors:
+          - type: "string_pattern_mismatch"
+            loc: ["study_uid"]
+            msg: "String should match pattern '^[0-9.]+$'"
+    ServiceRequestNotOfEncounter:
+      summary: The service request is not of the encounter
+      value:
+        errors:
+          - type: "validation_error"
+            msg: {service_request_id: ["Service request does not belong to this encounter"]}
+    ImagingStudyCancelled:
+      summary: The imaging study is cancelled
+      value:
+        errors:
+          - type: "imaging_study_cancelled"
+            msg: "The service request's imaging study is cancelled"
+    NoFiles:
+      summary: No files were sent
+      value:
+        errors:
+          - type: "validation_error"
+            msg: {files: ["This value is required"]}
+    TooManyFiles:
+      summary: More than 20 files
+      value:
+        errors:
+          - type: "validation_error"
+            msg: {files: ["At most 20 files are allowed"]}
+    BatchTooLarge:
+      summary: Several files over 50 MB in total
+      value:
+        errors:
+          - type: "validation_error"
+            msg: {files: ["The files are over 50 MB in total"]}
+    LinkedToAnotherPatient:
+      summary: The study is already linked to another patient
+      value:
+        errors:
+          - type: "study_link_conflict"
+            msg: "Study is already linked to another patient"
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+    LinkedToAnotherServiceRequest:
+      summary: The study is already linked to another service request
+      value:
+        errors:
+          - type: "study_link_conflict"
+            msg: "Study is already linked to a different service request: 3fa85f64-5717-4562-b3fc-2c963f66afa6"
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+    LinkedToAnotherEncounter:
+      summary: The study is already linked to another encounter, without a service request
+      value:
+        errors:
+          - type: "study_link_conflict"
+            msg: "Study is already linked to a different encounter: 9b2d6c1e-4f0a-4c58-8a77-2f1e5d3b6a90"
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+    LinkedToEncounterWithoutServiceRequest:
+      summary: The study is already linked to this encounter, without a service request
+      value:
+        errors:
+          - type: "study_link_conflict"
+            msg: "Study is already linked to this encounter without a service request"
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+    AccessionNumberUnmatched:
+      summary: No imaging study has the accession number
+      value:
+        errors:
+          - type: "accession_number_unmatched"
+            msg: "No imaging study in the facility has the accession number"
+    TooManyStudies:
+      summary: More than 50 studies
+      value:
+        errors:
+          - type: "too_long"
+            loc: ["studies"]
+            msg: "List should have at most 50 items after validation, not 51"
+    TooManySopInstances:
+      summary: More than 20,000 SOP Instance UIDs
+      value:
+        errors:
+          - type: "value_error"
+            msg: "Value error, At most 20000 SOP Instance UIDs are allowed"
+    RepeatedStudy:
+      summary: The same study twice
+      value:
+        errors:
+          - type: "value_error"
+            msg: "Value error, Each study_uid must appear only once"
+    FacilityNotFound:
+      summary: No such facility
+      value:
+        errors:
+          - type: "object_not_found"
+            msg: "No Facility matches the given query."
+    PatientNotFound:
+      summary: No such patient
+      value:
+        errors:
+          - type: "object_not_found"
+            msg: "No Patient matches the given query."
+    EncounterNotFound:
+      summary: No such encounter
+      value:
+        errors:
+          - type: "object_not_found"
+            msg: "No Encounter matches the given query."
+    ServiceRequestNotFound:
+      summary: No such service request
+      value:
+        errors:
+          - type: "object_not_found"
+            msg: "No ServiceRequest matches the given query."
+    MissingAccessionNumber:
+      summary: The accession number is missing
+      value:
+        errors:
+          - type: "missing"
+            loc: ["accession_number"]
+            msg: "Field required"
+
   responses:
     UploadResults:
       description: |
@@ -511,30 +759,243 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ImagingStudyUploadResponse'
-          example:
-            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
-            service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
-            results:
-              - index: 0
-                sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
-                status: stored
-                error: null
-              - index: 1
-                sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.2"
-                status: invalid
-                error:
-                  type: duplicate
-                  msg: "File is already in the PACS"
-                  retryable: false
-                  uploaded: false
-              - index: 2
-                sop_instance_uid: null
-                status: invalid
-                error:
-                  type: file_unreadable
-                  msg: "Could not read the DICOM file"
-                  retryable: false
-                  uploaded: false
+          examples:
+            all_stored:
+              summary: Every file is stored
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: stored
+                    error: null
+                  - index: 1
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.2"
+                    status: stored
+                    error: null
+            partly_stored:
+              summary: One file is stored, the others are not
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: stored
+                    error: null
+                  - index: 1
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.2"
+                    status: invalid
+                    error:
+                      type: duplicate
+                      msg: "File is already in the PACS"
+                      retryable: false
+                      uploaded: false
+                  - index: 2
+                    sop_instance_uid: null
+                    status: invalid
+                    error:
+                      type: file_unreadable
+                      msg: "Could not read the DICOM file"
+                      retryable: false
+                      uploaded: false
+            file_unreadable:
+              summary: Not retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: null
+                    status: invalid
+                    error:
+                      type: file_unreadable
+                      msg: "Could not read the DICOM file"
+                      retryable: false
+                      uploaded: false
+            file_too_large:
+              summary: Not retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: null
+                    status: invalid
+                    error:
+                      type: file_too_large
+                      msg: "The files of the batch unzip to more than 2 GB"
+                      retryable: false
+                      uploaded: false
+            study_uid_mismatch:
+              summary: Not retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: study_uid_mismatch
+                      msg: "The file is of another study than study_uid"
+                      retryable: false
+                      uploaded: false
+            accession_number_mismatch:
+              summary: Not retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: accession_number_mismatch
+                      msg: "Accession number in the DICOM file does not match the service request"
+                      retryable: false
+                      uploaded: false
+            duplicate_in_request:
+              summary: Not retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: duplicate_in_request
+                      msg: "Another file of the batch has the same SOP Instance UID"
+                      retryable: false
+                      uploaded: false
+            duplicate:
+              summary: Not retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: duplicate
+                      msg: "File is already in the PACS"
+                      retryable: false
+                      uploaded: false
+            pacs_rejected:
+              summary: Not retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: pacs_rejected
+                      msg: "The PACS rejected the file"
+                      retryable: false
+                      uploaded: false
+            study_link_conflict:
+              summary: Not retryable, the file is in the PACS but not linked
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: study_link_conflict
+                      msg: "Study is already linked to a different service request: 3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                      retryable: false
+                      uploaded: true
+            upload_in_progress:
+              summary: Retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: upload_in_progress
+                      msg: "Another request is uploading this file"
+                      retryable: true
+                      uploaded: false
+            cleanup_in_progress:
+              summary: Retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: cleanup_in_progress
+                      msg: "A failed upload of this file is still being removed from the PACS, try again shortly"
+                      retryable: true
+                      uploaded: false
+            cache_unavailable:
+              summary: Retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: cache_unavailable
+                      msg: "The file could not be reserved for the upload, try again later"
+                      retryable: true
+                      uploaded: false
+            pacs_unavailable:
+              summary: Retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: pacs_unavailable
+                      msg: "Could not reach the PACS, try again later"
+                      retryable: true
+                      uploaded: false
+            pacs_error:
+              summary: Retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: pacs_error
+                      msg: "The PACS could not store the file"
+                      retryable: true
+                      uploaded: false
+            pacs_timeout:
+              summary: Retryable
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: pacs_timeout
+                      msg: "The PACS did not answer in time"
+                      retryable: true
+                      uploaded: false
 
     Unauthorized:
       description: Missing or invalid authentication
@@ -555,15 +1016,56 @@ components:
             detail: "You do not have permission to write radiology data for this facility"
 
     NotFound:
-      description: The facility, patient, encounter or service request does not exist
+      description: The patient, encounter or service request does not exist
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
-          example:
-            errors:
-              - type: "object_not_found"
-                msg: "No Encounter matches the given query."
+          examples:
+            patient_not_found:
+              $ref: '#/components/examples/PatientNotFound'
+            encounter_not_found:
+              $ref: '#/components/examples/EncounterNotFound'
+            service_request_not_found:
+              $ref: '#/components/examples/ServiceRequestNotFound'
+
+    ExternalUnauthorized:
+      description: Missing or invalid service account token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            token_missing:
+              summary: No token was sent
+              value:
+                detail: "Service account token is required"
+            token_invalid:
+              summary: The token is not of an active service account
+              value:
+                detail: "Invalid service account token"
+
+    ExternalForbidden:
+      description: The service account has no permission on the facility
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            no_permission:
+              summary: Needs can_write_upload_dicom_study
+              value:
+                detail: "You do not have permission to upload DICOM studies for this facility"
+
+    ExternalNotFound:
+      description: The facility does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            facility_not_found:
+              $ref: '#/components/examples/FacilityNotFound'
 
     InternalServerError:
       description: Unexpected error. The same request can be sent again.
