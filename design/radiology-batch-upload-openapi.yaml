@@ -33,15 +33,35 @@ info:
     The check uses only CARE's records, and does not depend on any setting. A study restored from
     the archive has an active record again.
 
-    **Uploaded to the wrong patient, then archived:**
+    **Types of archive.** Validate and upload treat them the same; they differ in how soon the
+    files go to cold storage, and in whether the study can be moved to another patient:
+
+    | Archived | Files | Move to another patient |
+    | --- | --- | --- |
+    | Manually, e.g. uploaded to the wrong patient | Stay in `STANDARD` for 10 days (configurable), then go to `STANDARD_IA` | Allowed without a diagnostic report |
+    | By CARE, as its service request was cancelled or entered in error | Same as manually | Allowed without a diagnostic report |
+    | Automatically, after the retention period | Go to cold storage straight away | Not allowed until it is restored |
+
+    CARE copies the files to `STANDARD_IA` itself, as an S3 lifecycle rule cannot do it before 30
+    days. From there they get cheaper over time like those of any archived study (#278).
+
+    A study whose service request has a diagnostic report, whatever the report's status, cannot be
+    moved, whether it is archived or not. An automatically archived study can be moved once it is
+    restored, if it has no report. The move (`move`, #286) checks this, not validate or upload.
+
+    **Uploaded to the wrong patient, then archived manually:**
 
     1. Uploading it to the right patient returns `study_archived`.
-    2. Restore it on the first patient (`unarchive`, #278).
-    3. Move it to the right patient (`move`, #286). The files are already in the PACS.
-    4. Validate for the right patient now returns the files as duplicates. Only files that were
-       never uploaded are left to send.
+    2. Move it to the right patient. It stays archived, and its files are not read or uploaded
+       again.
+    3. Restore it there (`unarchive`, #278). This is immediate while its files are in `STANDARD`,
+       takes minutes from `STANDARD_IA`, and up to 48 hours from the Glacier classes;
+       `unarchive-estimate` gives the expected time. Until it is done, validate and upload still return `study_archived`.
+    4. Validate then returns the files as duplicates. Only files that were never uploaded are left
+       to send.
 
-    A study that is not archived yet needs only the move.
+    When the move is not allowed, the study can only be restored on its own patient. A study that
+    is not archived should be moved without archiving it.
 
     **Archived during an upload:** the archive and the upload both take the Study UID lock, and the
     upload checks for an archived record again before it links the study. The files already sent are
@@ -176,7 +196,7 @@ paths:
                     errors:
                       - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
                         type: study_archived
-                        msg: "Study is archived under another patient, restore it there before uploading"
+                        msg: "Study is archived under another patient"
                     duplicates: []
                 being_restored:
                   summary: The study is being restored from the archive
@@ -781,7 +801,7 @@ components:
       value:
         errors:
           - type: "study_archived"
-            msg: "Study is archived under another patient, restore it there before uploading"
+            msg: "Study is archived under another patient"
             study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
     StudyBeingRestored:
       summary: The study is being restored from the archive
