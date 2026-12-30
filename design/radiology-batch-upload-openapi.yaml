@@ -14,6 +14,38 @@ info:
 
     **Old clients:** a request with a single `file` instead of `files` keeps its current behaviour
     and response, on both upload endpoints.
+
+    ## Archived studies
+
+    Written for the cold archive planned in #278: archiving keeps the study in the PACS and moves
+    its files to a cheaper storage class. The PACS ignores a file it already has and still reports
+    success, so an archived study cannot be uploaded again, not even for another patient: its files
+    would stay archived, under the first patient. Validate and upload reject it with
+    `study_archived` before anything is sent to the PACS.
+
+    | Study in CARE | Validate and upload |
+    | --- | --- |
+    | No record | No error |
+    | Active record | Link and duplicate checks as usual, whether or not another record is archived |
+    | Archived record only, `storage_status` `archiving`, `archived`, `restoring` or `failed` | `study_archived` |
+    | Archived record only, its files deleted from the PACS (its Study UID is cleared) | No error |
+
+    The check uses only CARE's records, and does not depend on any setting. A study restored from
+    the archive has an active record again.
+
+    **Uploaded to the wrong patient, then archived:**
+
+    1. Uploading it to the right patient returns `study_archived`.
+    2. Restore it on the first patient (`unarchive`, #278).
+    3. Move it to the right patient (`move`, #286). The files are already in the PACS.
+    4. Validate for the right patient now returns the files as duplicates. Only files that were
+       never uploaded are left to send.
+
+    A study that is not archived yet needs only the move.
+
+    **Archived during an upload:** the archive and the upload both take the Study UID lock, and the
+    upload checks for an archived record again before it links the study. The files already sent are
+    then `study_archived` with `uploaded: true`.
   version: 1.0.0-draft
 
 servers:
@@ -46,6 +78,8 @@ paths:
         - Duplicates are checked only when `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` is on.
         - A study linked to another patient is always a `study_link_conflict`. One linked to another
           service request or encounter is only while `CARE_RADIOLOGY_UNIQUE_STUDY_PER_SR` is on.
+        - A study that is archived and still in the PACS is always `study_archived`, for any
+          patient. It must be restored first.
 
         The client uploads every study that is not in `errors`, without the files in `duplicates`.
         `valid` is true when no study has an error; duplicates do not make it false. An invalid
@@ -125,6 +159,33 @@ paths:
                       - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
                         type: study_link_conflict
                         msg: "Study is already linked to this encounter without a service request"
+                    duplicates: []
+                archived:
+                  summary: The study is archived
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                        type: study_archived
+                        msg: "Study is archived, restore it before uploading"
+                    duplicates: []
+                archived_under_another_patient:
+                  summary: The study is archived under another patient
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                        type: study_archived
+                        msg: "Study is archived under another patient, restore it there before uploading"
+                    duplicates: []
+                being_restored:
+                  summary: The study is being restored from the archive
+                  value:
+                    valid: false
+                    errors:
+                      - study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                        type: study_archived
+                        msg: "Study is being restored from the archive, try again later"
                     duplicates: []
                 accession_number_mismatch:
                   summary: The accession number is not the service request's
@@ -222,7 +283,7 @@ paths:
           description: |
             The whole batch is rejected and nothing is stored: invalid body, a limit is exceeded,
             the service request is not of the encounter, the imaging study is cancelled, or the
-            study is already linked elsewhere.
+            study is already linked elsewhere or archived.
           content:
             application/json:
               schema:
@@ -250,6 +311,12 @@ paths:
                   $ref: '#/components/examples/LinkedToAnotherEncounter'
                 linked_to_encounter_without_service_request:
                   $ref: '#/components/examples/LinkedToEncounterWithoutServiceRequest'
+                archived:
+                  $ref: '#/components/examples/StudyArchived'
+                archived_under_another_patient:
+                  $ref: '#/components/examples/StudyArchivedUnderAnotherPatient'
+                being_restored:
+                  $ref: '#/components/examples/StudyBeingRestored'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -288,7 +355,7 @@ paths:
           description: |
             The whole batch is rejected and nothing is stored: invalid body, a limit is exceeded,
             no non-cancelled imaging study in the facility has the accession number, or the study
-            is already linked elsewhere.
+            is already linked elsewhere or archived.
           content:
             application/json:
               schema:
@@ -314,6 +381,12 @@ paths:
                   $ref: '#/components/examples/LinkedToAnotherEncounter'
                 linked_to_encounter_without_service_request:
                   $ref: '#/components/examples/LinkedToEncounterWithoutServiceRequest'
+                archived:
+                  $ref: '#/components/examples/StudyArchived'
+                archived_under_another_patient:
+                  $ref: '#/components/examples/StudyArchivedUnderAnotherPatient'
+                being_restored:
+                  $ref: '#/components/examples/StudyBeingRestored'
         '401':
           $ref: '#/components/responses/ExternalUnauthorized'
         '403':
@@ -418,6 +491,7 @@ components:
           enum:
             - accession_number_mismatch
             - study_link_conflict
+            - study_archived
         msg:
           type: string
 
@@ -520,6 +594,7 @@ components:
             - `duplicate`: already in the PACS
             - `pacs_rejected`: the PACS refused the file
             - `study_link_conflict`: stored, but the study was linked elsewhere meanwhile
+            - `study_archived`: stored, but the study was archived meanwhile
 
             Retryable:
             - `upload_in_progress`: another request is uploading the file
@@ -537,6 +612,7 @@ components:
             - duplicate
             - pacs_rejected
             - study_link_conflict
+            - study_archived
             - upload_in_progress
             - cleanup_in_progress
             - cache_unavailable
@@ -550,7 +626,7 @@ components:
           description: Whether sending the same file again can succeed
         uploaded:
           type: boolean
-          description: True only for `study_link_conflict`, whose file is in the PACS but not linked
+          description: True only for `study_link_conflict` and `study_archived`, whose file is in the PACS but not linked
 
     FileUploadResult:
       type: object
@@ -692,6 +768,27 @@ components:
         errors:
           - type: "study_link_conflict"
             msg: "Study is already linked to this encounter without a service request"
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+    StudyArchived:
+      summary: The study is archived
+      value:
+        errors:
+          - type: "study_archived"
+            msg: "Study is archived, restore it before uploading"
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+    StudyArchivedUnderAnotherPatient:
+      summary: The study is archived under another patient
+      value:
+        errors:
+          - type: "study_archived"
+            msg: "Study is archived under another patient, restore it there before uploading"
+            study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+    StudyBeingRestored:
+      summary: The study is being restored from the archive
+      value:
+        errors:
+          - type: "study_archived"
+            msg: "Study is being restored from the archive, try again later"
             study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
     AccessionNumberUnmatched:
       summary: No imaging study has the accession number
@@ -910,6 +1007,20 @@ components:
                     error:
                       type: study_link_conflict
                       msg: "Study is already linked to a different service request: 3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                      retryable: false
+                      uploaded: true
+            study_archived:
+              summary: Not retryable, the file is in the PACS but not linked
+              value:
+                study_uid: "1.2.840.10008.5.1.4.1.1.2.1234"
+                service_request_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                results:
+                  - index: 0
+                    sop_instance_uid: "1.2.840.10008.5.1.4.1.1.2.1234.1.1"
+                    status: invalid
+                    error:
+                      type: study_archived
+                      msg: "The study was archived during the upload"
                       retryable: false
                       uploaded: true
             upload_in_progress:
