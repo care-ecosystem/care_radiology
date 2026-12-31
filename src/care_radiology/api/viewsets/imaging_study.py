@@ -23,17 +23,21 @@ from care_radiology.api.specs.imaging_study import (
     ImagingStudyRetrieveSpec,
     ImagingStudyUpdateSpec,
 )
+from care_radiology.api.specs.upload import (
+    ImagingStudyUploadResponseSpec,
+    ImagingStudyUploadSpec,
+    ImagingStudyValidateResponseSpec,
+    ImagingStudyValidateSpec,
+)
 from care_radiology.api.viewsets.mixins import DicomUploadMixin
-from care_radiology.constants import DICOM_FILE_EXTENSIONS
 from care_radiology.models.dicom_study import DicomStudy
-from care_radiology.models.imaging_study import ImagingStudy, ImagingStudyStatus
+from care_radiology.models.imaging_study import ImagingStudy
+from care_radiology.services.batch_upload_service import find_imaging_study, validate_studies
 from care_radiology.services.dicom_service import (
+    DicomUploadError,
     PacsDeleteError,
     archive_study,
     fetch_studies,
-    imaging_study_for_encounter,
-    imaging_study_for_service_request,
-    validate_accession_number,
 )
 from care_radiology.settings import plugin_settings
 
@@ -140,30 +144,15 @@ class ImagingStudyViewSet(DicomUploadMixin, EMRListMixin, EMRRetrieveMixin, EMRU
             )
         )
 
-    @action(detail=False, methods=["post"])
-    def upload(self, request, *args, **kwargs):
+    def get_upload_target(self, encounter_id, service_request_id):
+        """The encounter and service request (None without an id) an upload is for, once the user may write to them."""
         patient = self.get_patient()
-        encounter_id = request.data.get("encounter_id")
-        service_request_id = request.data.get("service_request_id")
-        dcm_file = request.FILES.get("file")
-
-        errors = {}
-        if not encounter_id:
-            errors["encounter_id"] = "This value is required"
-        if not dcm_file:
-            errors["file"] = "This value is required"
-        elif not dcm_file.name.lower().endswith(DICOM_FILE_EXTENSIONS):
-            errors["file"] = "Only .dcm and .dicom files are supported"
-        if errors:
-            raise ValidationError(errors)
-
         encounter = get_object_or_404(
             Encounter.objects.select_related("facility"), external_id=encounter_id, patient=patient
         )
-
         if not service_request_id:
             self.authorize_write_radiology_data(encounter.facility)
-            return self.handle_dicom_upload(imaging_study_for_encounter(encounter), dcm_file, user=request.user)
+            return encounter, None
 
         service_request = get_object_or_404(
             ServiceRequest.objects.select_related("facility", "imaging_study"),
@@ -173,23 +162,45 @@ class ImagingStudyViewSet(DicomUploadMixin, EMRListMixin, EMRRetrieveMixin, EMRU
         if service_request.encounter_id != encounter.id:
             raise ValidationError({"service_request_id": "Service request does not belong to this encounter"})
         self.authorize_write_radiology_data(service_request.facility)
+        return encounter, service_request
 
-        imaging_study = imaging_study_for_service_request(service_request)
-        if imaging_study.status == ImagingStudyStatus.CANCELLED:
-            raise ValidationError(
-                {
-                    "errors": [
-                        {"type": "imaging_study_cancelled", "msg": "The service request's imaging study is cancelled"}
-                    ]
-                }
+    # Checks the selected studies before the browser sends any file. Saves nothing.
+    @extend_schema(request=ImagingStudyValidateSpec, responses={200: ImagingStudyValidateResponseSpec})
+    @action(detail=False, methods=["post"], url_path="validate", url_name="validate")
+    def validate_upload(self, request, *args, **kwargs):
+        request_data = ImagingStudyValidateSpec.model_validate(request.data)
+        encounter, service_request = self.get_upload_target(request_data.encounter_id, request_data.service_request_id)
+        try:
+            result = validate_studies(find_imaging_study(encounter, service_request), request_data.studies)
+        except DicomUploadError as e:
+            logger.warning("Could not validate the studies: %s", e.message)
+            return Response(
+                data={"errors": [{"type": "pacs_unavailable", "msg": "Could not reach the PACS, try again later"}]},
+                status=status.HTTP_502_BAD_GATEWAY,
             )
+        return Response(result, status=status.HTTP_200_OK)
 
-        if plugin_settings.CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER:
-            validate_accession_number(dcm_file, service_request)
-        else:
-            logger.warning("DICOM accession number check is disabled on this instance, uploading without it")
-
-        return self.handle_dicom_upload(imaging_study, dcm_file, user=request.user)
+    # Several `files` of one study, with a result per file.
+    @extend_schema(responses={200: ImagingStudyUploadResponseSpec})
+    @action(detail=False, methods=["post"])
+    def upload(self, request, *args, **kwargs):
+        request_data = ImagingStudyUploadSpec.model_validate(dict(request.data.items()))
+        files = self.get_batch_files(request)
+        encounter, service_request = self.get_upload_target(request_data.encounter_id, request_data.service_request_id)
+        imaging_study = find_imaging_study(encounter, service_request)
+        accession_number = None
+        if service_request and plugin_settings.CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER:
+            # Without one yet, no file can match.
+            accession_number = imaging_study.accession_number or ""
+        return self.handle_dicom_batch_upload(
+            imaging_study,
+            files,
+            request_data.study_uid,
+            encounter,
+            service_request,
+            accession_number=accession_number,
+            user=request.user,
+        )
 
     @extend_schema(request=DicomStudyArchiveSpec, responses={200: DicomStudyArchiveStateSpec})
     @action(detail=False, methods=["post"], url_path=r"(?P<study_id>[^/.]+)/archive")

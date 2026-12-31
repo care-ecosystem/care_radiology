@@ -1,5 +1,4 @@
 import logging
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
@@ -7,7 +6,6 @@ from urllib.parse import quote
 import requests
 from django.core.cache import cache
 from django.db import connection, transaction
-from django.db.models.functions import Greatest
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
@@ -25,11 +23,8 @@ from care_radiology.constants import (
     DICOM_STUDY_LOCK_KEY_TEMPLATE,
     DICOM_SOP_INSTANCE_CLEANUP_MARGIN,
     DICOM_SOP_INSTANCE_CLEANUP_MARKER,
-    DICOM_SOP_INSTANCE_CLEANUP_POLL_INTERVAL,
     DICOM_SOP_INSTANCE_CLEANUP_TIMEOUT,
-    DICOM_SOP_INSTANCE_CLEANUP_WAIT,
     DICOM_SOP_INSTANCE_KEY_TEMPLATE,
-    DICOM_SOP_INSTANCE_UPLOAD_KEY_TEMPLATE,
     DICOM_STUDY_SOP_GENERATION_KEY_TEMPLATE,
     DICOM_STUDY_UPLOAD_CACHE_TIMEOUT,
     MPPS_TAG_DISPLAY_BY_STATUS,
@@ -38,19 +33,13 @@ from care_radiology.constants import (
 from care_radiology.models.dicom_study import DicomStudy
 from care_radiology.models.imaging_study import ImagingStudy, ImagingStudyStatus
 from care_radiology.settings import plugin_settings
-from care_radiology.utils.patient import get_dicom_patient_id
 from care_radiology.utils.dicom import (
     DICOM_TAG,
-    DicomParseError,
     d_datetime_to_iso,
     d_find,
     d_query_series_for_study,
     d_query_study,
     d_query_study_sop_instance_uids,
-    encode_file_multipart_related,
-    read_accession_number,
-    read_sop_instance_uid,
-    read_study_instance_uid,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,10 +54,9 @@ class DicomUploadError(Exception):
 
 
 class StudyLinkConflictError(Exception):
-    def __init__(self, message, study_uid=None):
+    def __init__(self, message):
         super().__init__(message)
         self.message = message
-        self.study_uid = study_uid
 
 
 class PacsDeleteError(Exception):
@@ -172,29 +160,6 @@ def invalidate_study_upload_cache(study_uid):
     cache.delete(DICOM_STUDY_SOP_GENERATION_KEY_TEMPLATE.format(study_uid))
 
 
-def read_file_study_uid(dcm_file):
-    try:
-        study_uid = read_study_instance_uid(dcm_file)
-    except DicomParseError as e:
-        raise _validation_error(
-            "study_uid_unreadable", "Could not read the Study Instance UID from the DICOM file", details=e.message
-        ) from e
-    if not study_uid:
-        raise _validation_error("study_uid_missing", "DICOM file does not contain a Study Instance UID")
-    return study_uid
-
-
-def _validate_study_links(imaging_study, study_uid):
-    """
-    Rejects, before the upload, a Study UID the cached links show under another patient, encounter or service
-    request. The check under the Study UID lock after the upload stays the authoritative one.
-    """
-    try:
-        _check_study_not_linked_elsewhere(imaging_study, study_uid, _cached_study_links(study_uid))
-    except StudyLinkConflictError as e:
-        raise _validation_error("study_link_conflict", e.message, study_uid=study_uid) from e
-
-
 # SOP Instance keys outlive their generation key, which is added after them, so a generation never
 # points at keys that have already expired.
 _SOP_INSTANCE_KEY_TIMEOUT = DICOM_STUDY_UPLOAD_CACHE_TIMEOUT + 60
@@ -239,60 +204,6 @@ def _upload_claim_timeout():
     )
 
 
-def _claim_sop_instance(study_uid, sop_instance_uid):
-    """
-    Adds the upload claim of the SOP Instance UID and returns its key, once the study's keys, filled from the PACS
-    first if needed, show the file is not stored. Returns None when another request is uploading the file or the
-    PACS has it. A claim held by the cleanup of a failed upload of the file is waited for, since the cleanup
-    releases it.
-    """
-    claim_key = DICOM_SOP_INSTANCE_UPLOAD_KEY_TEMPLATE.format(study_uid, sop_instance_uid)
-    deadline = time.monotonic() + DICOM_SOP_INSTANCE_CLEANUP_WAIT
-    while not cache.add(claim_key, True, timeout=_upload_claim_timeout()):
-        value = cache.get(claim_key)
-        if value is None:
-            # Released since the add, claim it again.
-            continue
-        if not _is_cleanup_marker(value):
-            return None
-        if time.monotonic() >= deadline:
-            raise DicomUploadError(
-                "A failed upload of this file is still being removed from the PACS, try again shortly",
-                status_code=409,
-                extra={"sop_instance_uid": sop_instance_uid},
-            )
-        time.sleep(DICOM_SOP_INSTANCE_CLEANUP_POLL_INTERVAL)
-
-    try:
-        generation = cache.get(DICOM_STUDY_SOP_GENERATION_KEY_TEMPLATE.format(study_uid)) or _seed_sop_set(study_uid)
-    except Exception:
-        cache.delete(claim_key)
-        raise
-    if cache.get(DICOM_SOP_INSTANCE_KEY_TEMPLATE.format(study_uid, generation, sop_instance_uid)) is not None:
-        cache.delete(claim_key)
-        return None
-    return claim_key
-
-
-def _release_stored_sop_instance(study_uid, sop_instance_uid, claim_key):
-    """
-    Adds the key of a file the PACS stored to the study's current generation, then releases its upload claim. Run
-    once the upload's record is committed, so a generation filled from the PACS after the release has the file.
-    """
-    try:
-        generation = cache.get(DICOM_STUDY_SOP_GENERATION_KEY_TEMPLATE.format(study_uid)) or _seed_sop_set(study_uid)
-        cache.set(
-            DICOM_SOP_INSTANCE_KEY_TEMPLATE.format(study_uid, generation, sop_instance_uid),
-            True,
-            timeout=_SOP_INSTANCE_KEY_TIMEOUT,
-        )
-    except Exception:
-        # Without a generation, the next upload of the study fills one from the PACS, which has the file.
-        logger.exception("Could not add the stored file %s to the study's keys", sop_instance_uid)
-    finally:
-        cache.delete(claim_key)
-
-
 def _is_cleanup_marker(value):
     return isinstance(value, str) and value.startswith(DICOM_SOP_INSTANCE_CLEANUP_MARKER.format(""))
 
@@ -315,118 +226,23 @@ def _start_failed_upload_cleanup(study_uid, sop_instance_uid, claim_key):
         cache.delete(claim_key)
 
 
-def upload_dicom_file(imaging_study, dcm_file, user=None):
-    """
-    Uploads a DICOM file to the PACS. Its Study UID is checked against the cached links of the study, and its
-    SOP Instance UID is claimed for the upload, which rejects a file another request is uploading or that the
-    study's cached SOP Instance keys show in the PACS. The claim is kept apart from those expiring keys until the
-    upload's record is committed. The PACS stores the file under the CARE patient's Patient ID.
-    """
-    if not dcm_file:
-        raise DicomUploadError("No file provided", status_code=400)
-
-    study_uid = read_file_study_uid(dcm_file)
-    _validate_study_links(imaging_study, study_uid)
-
-    claim_key = None
-    stored = False
-    try:
-        duplicate_check_enabled = plugin_settings.CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE
-        if not duplicate_check_enabled:
-            logger.warning("DICOM duplicate check is disabled on this instance, uploading without it")
-
-        if duplicate_check_enabled:
-            sop_instance_uid = read_sop_instance_uid(dcm_file)
-            if sop_instance_uid:
-                claim_key = _claim_sop_instance(study_uid, sop_instance_uid)
-                if claim_key is None:
-                    raise DicomUploadError(
-                        "Duplicate: File already uploaded.",
-                        status_code=409,
-                        extra={"duplicate": True, "sop_instance_uid": sop_instance_uid},
-                    )
-
-        body, content_type = encode_file_multipart_related(dcm_file)
-
-        try:
-            upload_response = requests.post(
-                url=f"{DCM4CHEE_BASEURL}/rs/studies",
-                # dcm4chee sets each query parameter as an attribute of the stored file, overwriting its value.
-                params={"PatientID": get_dicom_patient_id(imaging_study.patient)},
-                data=body,
-                headers={
-                    "Content-Type": content_type,
-                    "Accept": "application/dicom+json",
-                },
-                timeout=(
-                    plugin_settings.CARE_RADIOLOGY_PACS_CONNECT_TIMEOUT,
-                    plugin_settings.CARE_RADIOLOGY_PACS_UPLOAD_TIMEOUT,
-                ),
-            )
-            if upload_response.status_code not in [200, 201]:
-                raise DicomUploadError(
-                    "Failed to upload to DCM4CHE",
-                    status_code=502,
-                    extra={"status_code": upload_response.status_code},
-                )
-        except (requests.RequestException, DicomUploadError) as e:
-            # The PACS may have stored the file anyway, so its claim goes to the cleanup straight away.
-            if claim_key:
-                _start_failed_upload_cleanup(study_uid, sop_instance_uid, claim_key)
-                claim_key = None
-            if isinstance(e, requests.Timeout):
-                raise DicomUploadError(
-                    "DCM4CHE upload timeout",
-                    status_code=504,
-                    extra={"details": str(e)},
-                ) from e
-            raise
-        stored = True
-        if claim_key:
-            transaction.on_commit(lambda: _release_stored_sop_instance(study_uid, sop_instance_uid, claim_key))
-
-        with transaction.atomic():
-            _lock_study_uid(study_uid)
-            linked_elsewhere = _check_study_not_linked_elsewhere(imaging_study, study_uid, _load_study_links(study_uid))
-            (dicom_study, created) = DicomStudy.objects.update_or_create(
-                dicom_study_uid=study_uid,
-                imaging_study=imaging_study,
-                is_archived=False,
-                defaults={"updated_by": user} if user else {},
-                create_defaults={"created_by": user, "updated_by": user},
-            )
-            if created and linked_elsewhere:
-                logger.warning(
-                    "DICOM study validation is disabled on this instance, adding study %s to imaging study %s as well",
-                    study_uid,
-                    imaging_study.external_id,
-                )
-        if created:
-            transaction.on_commit(lambda: _cache_study_links(study_uid))
-
-        cache.delete(DICOM_STUDY_CACHE_KEY_TEMPLATE.format(study_uid))
-        study_details = fetch_study(dicom_study)
-        if study_details is None:
-            raise DicomUploadError(
-                "Upload succeeded but failed to fetch complete study details from DCM4CHE",
-                status_code=500,
-                extra={"study_uid": study_uid},
-            )
-        save_study_counts(dicom_study, study_details)
-
-        return {
-            "study_uid": study_uid,
-            "study": study_details,
-        }
-
-    except (DicomUploadError, StudyLinkConflictError):
-        raise
-    except Exception as e:
-        logger.exception("Unexpected error during DICOM upload")
-        raise DicomUploadError("Exception occurred", status_code=500, extra={"details": str(e)})
-    finally:
-        if claim_key and not stored:
-            cache.delete(claim_key)
+def _link_study(imaging_study, study_uid, links, user):
+    """Adds the study to the imaging study unless `links` show it elsewhere. Run under the Study UID lock."""
+    linked_elsewhere = _check_study_not_linked_elsewhere(imaging_study, links)
+    dicom_study, created = DicomStudy.objects.update_or_create(
+        dicom_study_uid=study_uid,
+        imaging_study=imaging_study,
+        is_archived=False,
+        defaults={"updated_by": user} if user else {},
+        create_defaults={"created_by": user, "updated_by": user},
+    )
+    if created and linked_elsewhere:
+        logger.warning(
+            "DICOM study validation is disabled on this instance, adding study %s to imaging study %s as well",
+            study_uid,
+            imaging_study.external_id,
+        )
+    return dicom_study
 
 
 def count_study_instances(series):
@@ -439,25 +255,7 @@ def count_study_instances(series):
         return None
 
 
-def save_study_counts(dicom_study, study_details):
-    """
-    Saves the study's series and instance counts from its PACS details, only ever raising them,
-    so a parallel upload that fetched the study earlier cannot lower them. An unreadable count
-    is logged and skipped rather than failing the upload.
-    """
-    series = study_details["study_series"]
-    number_of_instances = count_study_instances(series)
-    if number_of_instances is None:
-        logger.warning("Study %s has an unreadable series instance count, counts not updated", dicom_study.pk)
-        return
-
-    DicomStudy.objects.filter(pk=dicom_study.pk).update(
-        number_of_series=Greatest("number_of_series", len(series)),
-        number_of_instances=Greatest("number_of_instances", number_of_instances),
-    )
-
-
-def _check_study_not_linked_elsewhere(imaging_study, study_uid, links):
+def _check_study_not_linked_elsewhere(imaging_study, links):
     """
     Rejects a Study UID that a non-archived record (one of `links`, from _load_study_links) already has under
     another imaging study. Run under the Study UID lock, concurrent uploads cannot both pass it. Returns whether
@@ -465,7 +263,7 @@ def _check_study_not_linked_elsewhere(imaging_study, study_uid, links):
     """
     others = [link for link in links if link["imaging_study_id"] != imaging_study.id]
     if any(link["patient_id"] != imaging_study.patient_id for link in others):
-        raise StudyLinkConflictError("Study is already linked to another patient", study_uid=study_uid)
+        raise StudyLinkConflictError("Study is already linked to another patient")
 
     if not others:
         return False
@@ -475,15 +273,11 @@ def _check_study_not_linked_elsewhere(imaging_study, study_uid, links):
     other_service_request_id = other["service_request_id"]
     if other_service_request_id is None:
         if other["encounter_id"] == imaging_study.encounter_id:
-            raise StudyLinkConflictError(
-                "Study is already linked to this encounter without a service request", study_uid=study_uid
-            )
+            raise StudyLinkConflictError("Study is already linked to this encounter without a service request")
         raise StudyLinkConflictError(
-            f"Study is already linked to a different encounter: {other['encounter_external_id']}", study_uid=study_uid
+            f"Study is already linked to a different encounter: {other['encounter_external_id']}"
         )
-    raise StudyLinkConflictError(
-        f"Study is already linked to a different service request: {other_service_request_id}", study_uid=study_uid
-    )
+    raise StudyLinkConflictError(f"Study is already linked to a different service request: {other_service_request_id}")
 
 
 def imaging_study_for_service_request(service_request):
@@ -501,34 +295,6 @@ def imaging_study_for_service_request(service_request):
 def _validation_error(error_type, msg, **extra):
     # emr_exception_handler returns an {"errors": [...]} detail as is, with status 400.
     return ValidationError({"errors": [{"type": error_type, "msg": msg, **extra}]})
-
-
-def read_file_accession_number(dcm_file):
-    try:
-        accession_number = read_accession_number(dcm_file)
-    except DicomParseError as e:
-        raise _validation_error(
-            "accession_number_unreadable",
-            "Could not read the accession number from the DICOM file",
-            details=e.message,
-        ) from e
-    if not accession_number:
-        raise _validation_error("accession_number_missing", "DICOM file does not contain an accession number")
-    return accession_number
-
-
-def validate_accession_number(dcm_file, service_request):
-    file_accession_number = read_file_accession_number(dcm_file)
-    try:
-        imaging_study = service_request.imaging_study
-    except ImagingStudy.DoesNotExist:
-        raise _validation_error(
-            "imaging_study_missing", "Service request has no imaging study to match the accession number against"
-        ) from None
-    if file_accession_number != imaging_study.accession_number:
-        raise _validation_error(
-            "accession_number_mismatch", "Accession number in the DICOM file does not match the service request"
-        )
 
 
 def imaging_study_for_accession_number(accession_number, facility):
@@ -910,9 +676,8 @@ def archive_study(study, archive_reason, archived_by=None):
     study_uid = study.dicom_study_uid
     with transaction.atomic():
         deleted_from_pacs = False
+        _lock_study_uid(study.dicom_study_uid)
         if plugin_settings.CARE_RADIOLOGY_DELETE_STUDY_FROM_PACS_ON_ARCHIVE:
-            _lock_study_uid(study.dicom_study_uid)
-
             # The same Study Instance UID can be recorded against more than one patient; its
             # files stay in the PACS while any other record still shows them.
             still_in_use = (

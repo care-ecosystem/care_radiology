@@ -39,7 +39,7 @@ CARE backend plugin. PRs are reviewed by care_ci; the rules live in
   `DCM4CHEE_ARCHIVE_BASEURL` out of reach of the `setting_changed` reload. Read new ones at runtime.
 - `PLUGIN_CONFIGS` values usually arrive as strings and `PluginSettings._coerce` casts them to the
   default's type, so a new setting whose default has the wrong type silently inverts.
-- DICOM upload de-duplication spans `services/dicom_service.py` and the cache key templates in
+- DICOM upload de-duplication spans `services/{dicom,batch_upload}_service.py` and the cache key templates in
   `constants.py`: a per-SOP-instance claim, a per-study generation, and cleanup markers for failed
   uploads. Changing a key template, a timeout, or the claim/release order can admit a duplicate or
   wedge a study, and old and new keys coexist across a rolling deploy. Archiving also takes a
