@@ -1,5 +1,6 @@
 import io
 import logging
+import uuid
 import zlib
 from datetime import datetime
 from enum import Enum
@@ -36,6 +37,14 @@ class DICOM_TAG(Enum):
     SeriesDescription = "0008103E"
 
     SOPInstanceUID = "00080018"
+
+    NumberOfStudyRelatedSeries = "00201206"
+    NumberOfStudyRelatedInstances = "00201208"
+
+    ReferencedSOPSequence = "00081199"
+    FailedSOPSequence = "00081198"
+    ReferencedSOPInstanceUID = "00081155"
+    FailureReason = "00081197"
 
 
 def _query_pacs(url, log_ctx, params=None):
@@ -104,6 +113,34 @@ def d_query_study_sop_instance_uids(study_uid):
         if len(page) < _SOP_INSTANCE_QUERY_PAGE_SIZE:
             return sop_instance_uids
         offset += len(page)
+
+
+_STUDY_COUNT_QUERY_TIMEOUT = 5
+
+
+def d_query_study_counts(study_uid):
+    """The study's series and instance counts in the PACS, or None (logged) if they could not be read."""
+    try:
+        response = requests.get(
+            f"{DCM4CHEE_BASEURL}/rs/studies",
+            headers={"Accept": "application/dicom+json"},
+            params={
+                "StudyInstanceUID": study_uid,
+                "includefield": ",".join(
+                    [DICOM_TAG.NumberOfStudyRelatedSeries.value, DICOM_TAG.NumberOfStudyRelatedInstances.value]
+                ),
+            },
+            timeout=_STUDY_COUNT_QUERY_TIMEOUT,
+        )
+        response.raise_for_status()
+        study = response.json()[0]
+        return (
+            int(d_find(study, DICOM_TAG.NumberOfStudyRelatedSeries.value)[0]),
+            int(d_find(study, DICOM_TAG.NumberOfStudyRelatedInstances.value)[0]),
+        )
+    except (requests.RequestException, ValueError, TypeError, LookupError) as e:
+        logger.warning("Could not read the counts of study %s from the PACS: %s", study_uid, e)
+        return None
 
 
 def d_query_series_for_study(study_id):
@@ -190,89 +227,81 @@ def parse_date(date_str):
     raise ValueError("Must be a date (YYYY-MM-DD) or a date and time (YYYY-MM-DD HH:MM:SS)")
 
 
-def encode_file_multipart_related(file_obj):
-    """Encode a DICOM file as a multipart/related request body."""
-    import uuid
-
-    boundary = f"DICOMBOUNDARY-{uuid.uuid4().hex}"
-    file_bytes = file_obj.read()
-
-    body = (
-        (
-            f"--{boundary}\r\n"
-            f"Content-Type: application/dicom\r\n"
-            f"Content-Length: {len(file_bytes)}\r\n"
-            f"\r\n"
-        ).encode("utf-8")
-        + file_bytes
-        + f"\r\n--{boundary}--\r\n".encode("utf-8")
-    )
-
-    content_type = f'multipart/related; type="application/dicom"; boundary={boundary}'
-
-    return body, content_type
-
-
-# Explicit-VR little endian is mandated for the file meta group, so these are the
-# only VRs there that use the 12-byte (reserved + 4-byte length) header form.
-_FILE_META_LONG_FORM_VRS = (b"OB", b"OW", b"OF", b"SQ", b"UT", b"UN")
-
-FILE_META_GROUP = 0x0002
-MEDIA_STORAGE_SOP_INSTANCE_UID = (0x0002, 0x0003)
-
-
-def read_sop_instance_uid(file_obj):
+class MultipartRelatedBody:
     """
-    Read MediaStorageSOPInstanceUID (0002,0003) out of a DICOM Part 10 file's meta
-    group, which is identical to the dataset's SOPInstanceUID and uniquely identifies
-    this one file. Used to detect a re-upload of a file already stored in PACS.
+    DICOM files as one multipart/related request body, read from the files as it is sent instead of being held in
+    memory. Its length is known upfront, so it is sent with a Content-Length.
+    """
 
-    The meta group is always explicit VR little endian regardless of the transfer
-    syntax of the dataset that follows, so it can be parsed without a DICOM library.
-    Returns None if the file is not a parseable Part 10 file.
+    def __init__(self, files):
+        boundary = f"DICOMBOUNDARY-{uuid.uuid4().hex}"
+        self.content_type = f'multipart/related; type="application/dicom"; boundary={boundary}'
+        self._parts = []
+        self._length = 0
+        for file_obj in files:
+            size = file_obj.seek(0, io.SEEK_END)
+            file_obj.seek(0)
+            header = f"--{boundary}\r\nContent-Type: application/dicom\r\nContent-Length: {size}\r\n\r\n".encode()
+            self._parts += [io.BytesIO(header), file_obj, io.BytesIO(b"\r\n")]
+            self._length += len(header) + size + 2
+        closing = f"--{boundary}--\r\n".encode()
+        self._parts.append(io.BytesIO(closing))
+        self._length += len(closing)
+
+    def __len__(self):
+        return self._length
+
+    def __iter__(self):
+        while chunk := self.read(_INFLATE_CHUNK_SIZE):
+            yield chunk
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = self._length
+        chunks = []
+        while size and self._parts:
+            chunk = self._parts[0].read(size)
+            if chunk:
+                chunks.append(chunk)
+                size -= len(chunk)
+            else:
+                self._parts.pop(0)
+        return b"".join(chunks)
+
+
+def read_stow_results(response):
+    """
+    The SOP Instance UIDs a STOW-RS response lists as stored, and the failure reason (None when it has none) of each
+    one it lists as failed.
     """
     try:
-        file_obj.seek(0)
-        if file_obj.read(132)[128:] != b"DICM":
-            return None
+        dataset = response.json()
+    except ValueError:
+        logger.warning("PACS returned invalid JSON for an upload: status=%s", response.status_code)
+        return set(), {}
+    if isinstance(dataset, list):
+        dataset = dataset[0] if dataset else {}
 
-        while True:
-            header = file_obj.read(8)
-            if len(header) < 8:
-                return None
+    def items(tag):
+        return dataset.get(tag.value, {}).get("Value", [])
 
-            group = int.from_bytes(header[0:2], "little")
-            element = int.from_bytes(header[2:4], "little")
-            vr = header[4:6]
+    def first(item, tag):
+        return (item.get(tag.value, {}).get("Value") or [None])[0]
 
-            # Past the meta group the transfer syntax may change, and the UID we want
-            # is always present within it, so there is nothing left to look for.
-            if group != FILE_META_GROUP:
-                return None
-
-            if vr in _FILE_META_LONG_FORM_VRS:
-                # Long form: the 2 reserved bytes are header[6:8], already consumed
-                # above, and the length is the 4 bytes that follow.
-                length = int.from_bytes(file_obj.read(4), "little")
-            else:
-                length = int.from_bytes(header[6:8], "little")
-
-            value = file_obj.read(length)
-            if (group, element) == MEDIA_STORAGE_SOP_INSTANCE_UID:
-                # UIDs are padded to an even length with a trailing null byte.
-                return value.decode("ascii").rstrip("\x00").strip() or None
-    except (OSError, UnicodeDecodeError, ValueError):
-        logger.warning("Could not read SOP Instance UID from DICOM file meta group")
-        return None
-    finally:
-        # encode_file_multipart_related() reads the file from the start.
-        file_obj.seek(0)
+    stored = {first(item, DICOM_TAG.ReferencedSOPInstanceUID) for item in items(DICOM_TAG.ReferencedSOPSequence)}
+    failed = {
+        first(item, DICOM_TAG.ReferencedSOPInstanceUID): first(item, DICOM_TAG.FailureReason)
+        for item in items(DICOM_TAG.FailedSOPSequence)
+    }
+    return stored, failed
 
 
+FILE_META_GROUP = 0x0002
 # Every VR that uses the 12-byte (VR, reserved, 4-byte length) header in explicit VR.
 _EXPLICIT_VR_LONG_FORM_VRS = (b"OB", b"OD", b"OF", b"OL", b"OV", b"OW", b"SQ", b"SV", b"UC", b"UN", b"UR", b"UT", b"UV")
 
 TRANSFER_SYNTAX_UID = (0x0002, 0x0010)
+SOP_INSTANCE_UID = (0x0008, 0x0018)
 ACCESSION_NUMBER = (0x0008, 0x0050)
 STUDY_INSTANCE_UID = (0x0020, 0x000D)
 
@@ -425,12 +454,14 @@ def _skip_element(stream, tag, vr, length, implicit_vr, byteorder, depth=0):
             _skip_element(stream, *header, implicit_vr, byteorder, depth + 1)
 
 
-def _read_dataset_string(file_obj, target_tag, name):
+def _read_dataset_strings(file_obj, target_tags, name):
     """
-    Read a string element of the dataset (not the file meta group) from a DICOM Part 10 file.
-    Returns None if missing or empty; raises DicomParseError if the file cannot be parsed far
-    enough to determine the value.
+    Read string elements of the dataset (not the file meta group) from a DICOM Part 10 file in one pass, keyed by
+    tag. One that is missing or empty is None; raises DicomParseError if the file cannot be parsed far enough to
+    determine every value.
     """
+    values = dict.fromkeys(target_tags)
+    last_tag = max(target_tags)
     try:
         file_obj.seek(0)
         if file_obj.read(132)[128:] != b"DICM":
@@ -462,17 +493,20 @@ def _read_dataset_string(file_obj, target_tag, name):
         while True:
             header = _read_element_header(stream, implicit_vr, byteorder)
             if header is None:
-                return None
+                return values
             tag, vr, length = header
-            # Elements are in ascending tag order, so once past the target tag
-            # it is known to be absent, whatever this element's value holds.
-            if tag > target_tag:
-                return None
-            if tag == target_tag:
-                value = _read_value(stream, tag, length)
-                # Values are padded to an even length with a trailing space (or null for UIDs).
-                return value.decode("ascii", errors="replace").rstrip("\x00").strip() or None
-            _skip_element(stream, tag, vr, length, implicit_vr, byteorder)
+            # Elements are in ascending tag order, so once past the last target tag
+            # the rest are known to be absent, whatever this element's value holds.
+            if tag > last_tag:
+                return values
+            if tag not in values:
+                _skip_element(stream, tag, vr, length, implicit_vr, byteorder)
+                continue
+            value = _read_value(stream, tag, length)
+            # Values are padded to an even length with a trailing space (or null for UIDs).
+            values[tag] = value.decode("ascii", errors="replace").rstrip("\x00").strip() or None
+            if tag == last_tag:
+                return values
     except DicomParseError as e:
         logger.warning("Could not read %s from DICOM file: %s", name, e.message)
         raise
@@ -480,15 +514,16 @@ def _read_dataset_string(file_obj, target_tag, name):
         logger.warning("Could not read %s from DICOM file: %s", name, e)
         raise DicomParseError(f"Could not parse DICOM file: {e}") from e
     finally:
-        # encode_file_multipart_related() reads the file from the start.
+        # The upload to the PACS reads the file from the start.
         file_obj.seek(0)
 
 
-def read_accession_number(file_obj):
-    """Read Accession Number (0008,0050) from a DICOM Part 10 file, as _read_dataset_string does."""
-    return _read_dataset_string(file_obj, ACCESSION_NUMBER, "Accession Number")
-
-
-def read_study_instance_uid(file_obj):
-    """Read Study Instance UID (0020,000D) from a DICOM Part 10 file, as _read_dataset_string does."""
-    return _read_dataset_string(file_obj, STUDY_INSTANCE_UID, "Study Instance UID")
+def read_upload_identifiers(file_obj):
+    """
+    Read the Study Instance UID, SOP Instance UID and Accession Number from a DICOM Part 10 file. The SOP Instance
+    UID is the dataset's, which is the one the PACS stores the file under and names in its STOW-RS response.
+    """
+    values = _read_dataset_strings(
+        file_obj, [SOP_INSTANCE_UID, ACCESSION_NUMBER, STUDY_INSTANCE_UID], "the upload's identifiers"
+    )
+    return values[STUDY_INSTANCE_UID], values[SOP_INSTANCE_UID], values[ACCESSION_NUMBER]

@@ -1,7 +1,7 @@
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.viewsets import ViewSet
 
@@ -13,6 +13,7 @@ from care.utils.pagination.care_pagination import CareLimitOffsetPagination
 from care.utils.shortcuts import get_object_or_404
 from care_radiology.api.specs.external import DicomWorklistQuerySpec, WebhookMppsSpec
 from care_radiology.api.specs.modality import ModalityAssignmentStatusUpdateSpec, ModalityListQuerySpec
+from care_radiology.api.specs.upload import ExternalImagingStudyUploadSpec, ImagingStudyUploadResponseSpec
 from care_radiology.api.viewsets.mixins import DicomUploadMixin
 from care_radiology.constants import DICOM_CARE_TYPE, DICOM_ENABLER_CARE_TYPE
 from care_radiology.models.webhook_logs import RadiologyWebhookLogs
@@ -20,7 +21,6 @@ from care_radiology.security.authentication import ServiceAccountTokenAuthentica
 from care_radiology.services.dicom_service import (
     imaging_study_for_accession_number,
     process_mpps_webhook,
-    read_file_accession_number,
 )
 from care_radiology.services.modality_service import (
     get_modalities,
@@ -128,19 +128,24 @@ class FacilityExternalViewSet(DicomUploadMixin, ViewSet):
         )
         return Response(modality_detail(device), status=status.HTTP_200_OK)
 
+    # Several `files` of one study, with a result per file.
+    @extend_schema(responses={200: ImagingStudyUploadResponseSpec})
     @action(detail=False, methods=["post"], url_path="imaging_study/upload")
     def upload(self, request, *args, **kwargs):
         facility = self.get_facility()
         self.authorize_upload_dicom_study(facility)
-        dcm_file = request.FILES.get("file")
-        if not dcm_file:
-            raise ValidationError({"file": "This value is required"})
-
-        # The file is linked by its accession number, so one that cannot be linked is
-        # rejected before it reaches the PACS.
-        accession_number = read_file_accession_number(dcm_file)
-        imaging_study = imaging_study_for_accession_number(accession_number, facility)
-        return self.handle_dicom_upload(imaging_study, dcm_file, user=request.user)
+        request_data = ExternalImagingStudyUploadSpec.model_validate(dict(request.data.items()))
+        files = self.get_batch_files(request)
+        imaging_study = imaging_study_for_accession_number(request_data.accession_number, facility)
+        return self.handle_dicom_batch_upload(
+            imaging_study,
+            files,
+            request_data.study_uid,
+            imaging_study.encounter,
+            imaging_study.service_request,
+            accession_number=request_data.accession_number,
+            user=request.user,
+        )
 
     # MPPS status update, mapped to an imaging study status and, optionally, a ServiceRequest tag.
     @extend_schema(request=WebhookMppsSpec)

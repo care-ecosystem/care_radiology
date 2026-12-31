@@ -16,7 +16,17 @@ MPPS_TAG_DISPLAY_BY_STATUS = {
     "cancelled": MPPS_STATUS_DISCONTINUED,
 }
 
-DICOM_FILE_EXTENSIONS = (".dcm", ".dicom")
+
+# Limits of a batch upload. A file larger than the total is sent alone in its batch.
+BATCH_UPLOAD_MAX_FILES = 20
+BATCH_UPLOAD_MAX_TOTAL_SIZE = 50 * 1024 * 1024
+
+# Total size the gzipped files of a batch may unzip to.
+BATCH_UPLOAD_MAX_UNZIPPED_SIZE = 2 * 1024 * 1024 * 1024
+
+# Limits of a validate request
+VALIDATE_MAX_STUDIES = 2
+VALIDATE_MAX_SOP_INSTANCES = 20_000
 
 # Device care_type of the DICOM devices (one per modality machine) the DICOM Enabler connects to
 DICOM_CARE_TYPE = "dicom"
@@ -43,6 +53,9 @@ DICOM_SOP_INSTANCE_KEY_TEMPLATE = "radiology:dicom:study-sops:{}:{}:{}"
 # The claim of an upload in progress, keyed by Study UID and SOP Instance UID. It is kept apart from the study's
 # generation, so a generation that expires during the upload does not let a second upload of the file through.
 DICOM_SOP_INSTANCE_UPLOAD_KEY_TEMPLATE = "radiology:dicom:sop-upload:{}:{}"
+
+# Value a batch upload's claims hold, with the token of that request, so it only renews or releases its own.
+DICOM_SOP_INSTANCE_BATCH_CLAIM = "upload:{}"
 
 # Value an upload claim holds while the files of its failed upload are removed from the PACS, with the token of
 # that cleanup. An upload of the same file waits for the claim to be released instead of being rejected as a duplicate.

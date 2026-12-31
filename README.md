@@ -127,9 +127,9 @@ The plugin validates DICOM uploads and study links before accepting them. Each c
 
 | Setting | Default | What it validates |
 | --- | --- | --- |
-| `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` | `False` | Before uploading, searches the PACS for the file's SOP Instance UID and rejects the upload (`409`) if it is already stored, or if the same file is being uploaded concurrently. The `409` is returned by the plugin; the file is not sent to the PACS. |
-| `CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER` | `True` | Rejects an upload (`400`) to `patient/{patient_id}/imaging_study/upload/` with a `service_request_id` whose Accession Number (0008,0050) is unreadable, missing, or does not match the service request's imaging study accession number. The external upload always reads the accession number, whatever this setting is, because it links the file by it (see External APIs). |
-| `CARE_RADIOLOGY_UNIQUE_STUDY_PER_SR` | `True` | Rejects linking a study (`409`) that is already linked to a different imaging study of the same patient. A study already linked to another patient is rejected whatever this setting is. Applies to both uploads. |
+| `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE` | `False` | Before uploading, searches the PACS for each file's SOP Instance UID and rejects the file (`duplicate`) if it is already stored, or (`upload_in_progress`) if another request is uploading it. The file is not sent to the PACS. |
+| `CARE_RADIOLOGY_VALIDATE_ACCESSION_NUMBER` | `True` | Rejects each file (`accession_number_mismatch`) uploaded to `patient/{patient_id}/imaging_study/upload/` with a `service_request_id` whose Accession Number (0008,0050) is missing or does not match the service request's imaging study accession number. The external upload always checks it against the request's `accession_number`, whatever this setting is. |
+| `CARE_RADIOLOGY_UNIQUE_STUDY_PER_SR` | `True` | Rejects a study (`400`, `study_link_conflict`) that is already linked to a different imaging study of the same patient. A study already linked to another patient is rejected whatever this setting is. Applies to both uploads. |
 
 When a check is disabled, a warning is logged for each request that skips it. Disabling a check has these effects:
 
@@ -153,6 +153,15 @@ The files are deleted before the study is marked archived. If the PACS delete fa
 
 Uploading a study again after it was archived creates a new, active CARE study record under the same imaging study. The archived record is left as it is. If the archive did not delete the files from the PACS, re-uploading the same files is rejected as a duplicate (see `CARE_RADIOLOGY_REJECT_DUPLICATE_SOP_INSTANCE`).
 
+### Batch Upload
+
+Both upload endpoints accept several `files` of one study with its `study_uid`, and answer `200` with a result per file (`stored`, or `invalid` with an `error` that says whether it is `retryable`). An invalid file does not fail the others.
+
+- A batch is at most 20 files and 50 MB in total as sent; a larger file is sent alone. Files may be gzipped, and may unzip to at most 2 GB per batch.
+- `POST patient/{patient_id}/imaging_study/validate/` checks the studies' accession numbers, links and duplicates before any file is sent. It saves nothing, and the upload repeats every check on the files.
+- A study that only has archived records, whose files are still in the PACS, is rejected with `study_archived`, whatever the settings: the PACS ignores files it already has.
+- The proxy and Gunicorn in front of CARE need a body size and a timeout large enough for a batch.
+
 ### Patient ID of Uploaded Files
 
 Every upload sends the CARE patient's Patient ID with the file: their UHID, or their external id when they have no UHID. CARE sends it as a query parameter of the STOW-RS request, `POST /rs/studies?PatientID=<id>`. dcm4chee sets each query parameter on the stored file, overwriting the file's own value (its default `updatePolicy=OVERWRITE`). The study is then filed under the CARE patient in the PACS, while the file CARE received is left unchanged.
@@ -164,7 +173,7 @@ Machine-to-machine endpoints for the modality worklist server and other integrat
 | Endpoint | Purpose | Rate-limit setting (default) |
 | --- | --- | --- |
 | `GET facility/{facility_id}/external/worklist/` | Active service requests of the facility, newest first, each with its activity definition's locations and the active, available devices at each. Filters: `modality` (a location name: only requests at that location, each listing just that location and its devices), `created_date_after`, `created_date_before`. Paginated with `limit` / `offset` (default 14, max 200) and returns `count`. | `CARE_RADIOLOGY_RATE_LIMIT_DICOM_WORKLIST` (`100/m`) |
-| `POST facility/{facility_id}/external/imaging_study/upload/` | Uploads a DICOM file (`file` only) and links it by its Accession Number to the newest non-cancelled imaging study in the facility, whose patient the study then belongs to. A file whose accession number is unreadable, missing, or matches no imaging study is rejected (`400`) before it reaches the PACS. | `CARE_RADIOLOGY_RATE_LIMIT_DICOM_UPLOAD_EXTERNAL` (`2000/m`) |
+| `POST facility/{facility_id}/external/imaging_study/upload/` | Uploads several `files` of one study with its `accession_number` and `study_uid` (see Batch Upload). The study is linked by the accession number to the newest non-cancelled imaging study in the facility, whose patient it then belongs to. A request whose `accession_number` matches no imaging study is rejected (`400`), and a file with another accession number or none is `invalid`; neither reaches the PACS. | `CARE_RADIOLOGY_RATE_LIMIT_DICOM_UPLOAD_EXTERNAL` (`2000/m`) |
 | `PATCH facility/{facility_id}/external/imaging_study/status/` | MPPS status update: sets the service request's imaging study to `study_status` (`in_progress`, `completed` or `cancelled`; a study already `completed` or `cancelled` keeps its status), then adds the facility tag whose display is the matching MPPS status (`Scan Started`, `Scan Completed` or `Scan Cancelled` respectively) to the service request, if the facility has one. | `CARE_RADIOLOGY_RATE_LIMIT_WEBHOOK_STATUS` (`200/m`) |
 | `GET facility/{facility_id}/external/modalities/`<br>`GET .../modalities/{device_id}/`<br>`PATCH .../modalities/{device_id}/status/` | The facility's DICOM Enablers and DICOM devices, for the DICOM Enabler to pick from; one device with its DICOM endpoints; and assigning or unassigning a device. | `CARE_RADIOLOGY_RATE_LIMIT_MODALITIES` (`50/m`) |
 
